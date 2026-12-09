@@ -6,9 +6,9 @@
   "pages": [
     {
       "tag": "SdV",
-      "page_id": "DA_IMPOSTARE",
+      "page_id": "61594908411133",
       "registry_file": "reg2026.csv",
-      "drive_folder_id": "DA_IMPOSTARE",
+      "drive_folder_id": "1NdKISo_9k9QhFiUEKMVgwUe2vEdIzbS0",
       "token_env": "FB_TOKEN_SDV",
       "threads_token_env": "THREADS_TOKEN_SDV",
       "ai_label": false,
