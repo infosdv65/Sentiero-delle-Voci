@@ -1,0 +1,883 @@
+"""Web app per gestire le pubblicazioni delle pagine SdS e CdL.
+
+Funzioni: vedere lo stato dei post del giorno, approvare, modificare testo/hashtag/orario/link,
+riprovare, saltare o segnare come pubblicato. Accesso con utente e password (HTTP Basic).
+
+Configurazione (variabili d'ambiente):
+  APP_USER, APP_PASSWORD          accesso alla web app (completo)
+  GUEST_USER, GUEST_PASSWORD      accesso di sola lettura (opzionale)
+  GDRIVE_SA_JSON                  service account con accesso in scrittura alle cartelle Drive
+  GITHUB_TOKEN                    token fine-grained, solo contenuti del repository pagine-agent
+  GITHUB_REPO                     es. lorenz1971/pagine-agent
+"""
+import hashlib
+import hmac
+import html
+import os
+import secrets
+import time
+from datetime import date, datetime, timedelta
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+
+from pagine_agent.media import MediaError, MediaResolver, stem_suffix
+from pagine_agent.registry import Row, occurrences, read_csv, write_csv
+from webapp.stores import ConflictError
+
+APPROVED = "sì"
+STATE_ACTIONS = {"riprova", "salta", "pubblicato"}
+TIPI = ("Post", "Video", "Testo")
+SESSION_COOKIE = "pa_session"
+MAX_UPLOAD = 15 * 1024 * 1024
+UPLOAD_FOLDERS = {"Post": ("Images", {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}),
+                  "Testo": ("Text", {".txt": "text/plain", ".md": "text/markdown"})}
+
+
+def create_app(pages, registry_for, state_store, timezone="Europe/Rome",
+               calendar_year=2026, auth_user=None, auth_password=None, media_for=None,
+               guest_user=None, guest_password=None, uscite=None):
+    """pages: [{tag, registry_file, ...}]. registry_for(page) -> store con load()/save().
+    state_store: oggetto con load(tag) e save(tag, state, sha, message)."""
+    app = FastAPI(title="pagine-agent")
+    app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
+    security = HTTPBasic(auto_error=False)
+    tz = ZoneInfo(timezone)
+    by_tag = {p["tag"]: p for p in pages}
+
+    def credentials_ok(username, password):
+        if not (auth_user and auth_password):
+            return False
+        ok_user = secrets.compare_digest(username.encode(), auth_user.encode())
+        ok_pass = secrets.compare_digest(password.encode(), auth_password.encode())
+        return ok_user and ok_pass
+
+    def guest_ok(username, password):
+        if not (guest_user and guest_password):
+            return False
+        ok_user = secrets.compare_digest(username.encode(), guest_user.encode())
+        ok_pass = secrets.compare_digest(password.encode(), guest_password.encode())
+        return ok_user and ok_pass
+
+    def cookie_role(request):
+        """'admin', 'guest' oppure None, dal cookie di sessione firmato."""
+        raw = request.cookies.get(SESSION_COOKIE, "")
+        if "." not in raw:
+            return None
+        head, signature = raw.rsplit(".", 1)
+        role, expires = ("guest", head[1:]) if head.startswith("g") else ("admin", head)
+        if not expires.isdigit() or int(expires) < int(time.time()):
+            return None
+        key = guest_password if role == "guest" else auth_password
+        if not key:
+            return None
+        expected = session_signature(key, expires, role)
+        return role if secrets.compare_digest(signature, expected) else None
+
+    def require_auth(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+        if credentials and credentials_ok(credentials.username, credentials.password):
+            request.state.role = "admin"
+            return
+        if credentials and guest_ok(credentials.username, credentials.password):
+            request.state.role = "guest"
+            return
+        role = cookie_role(request)
+        if role:
+            request.state.role = role
+            return
+        target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        raise HTTPException(status_code=303, headers={"Location": f"/login?next={quote(target)}"})
+
+    def require_write(request: Request, _=Depends(require_auth)):
+        if getattr(request.state, "role", "admin") == "guest":
+            raise HTTPException(status_code=403, detail="Accesso di sola lettura: non puoi modificare nulla.")
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_form(next: str = "/", error: str = ""):
+        return page_html("Accesso", login_markup(next, error), music=False)
+
+    @app.post("/login")
+    def login_submit(username: str = Form(...), password: str = Form(...),
+                     remember: str = Form(""), next_url: str = Form("/", alias="next")):
+        if credentials_ok(username, password):
+            role = "admin"
+        elif guest_ok(username, password):
+            role = "guest"
+        else:
+            return HTMLResponse(page_markup("Accesso", login_markup(next_url, "Utente o password errati."), music=False),
+                                status_code=401)
+        days = 30 if remember else None
+        lifetime = 30 * 24 * 3600 if remember else 12 * 3600
+        expires = str(int(time.time()) + lifetime)
+        key = auth_password if role == "admin" else guest_password
+        head = expires if role == "admin" else "g" + expires
+        response = RedirectResponse(safe_next(next_url), status_code=303)
+        response.set_cookie(SESSION_COOKIE, f"{head}.{session_signature(key, expires, role)}",
+                            httponly=True, secure=True, samesite="lax",
+                            max_age=(days * 24 * 3600) if days else None)
+        return response
+
+    @app.post("/logout")
+    def logout():
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(SESSION_COOKIE, httponly=True, secure=True, samesite="lax")
+        return response
+
+    def page_or_404(tag):
+        if tag not in by_tag:
+            raise HTTPException(status_code=404, detail="Pagina sconosciuta")
+        return by_tag[tag]
+
+    def today():
+        return datetime.now(tz).timetuple().tm_yday
+
+    def media_listing(page):
+        """{Images: {nome: (id, mime)}, Video: {...}} della pagina; vuoto se non disponibile."""
+        if media_for is None:
+            return {}
+        try:
+            media = media_for(page)
+            return {"Images": media.list("Images"), "Video": media.list("Video")}
+        except Exception:
+            return {}
+
+    def media_info(tag, row, occ, listing):
+        """((cartella, url), None) se il media esiste; (None, motivo) altrimenti."""
+        folder = {"Post": "Images", "Video": "Video"}.get(row.kind)
+        if not folder or not listing:
+            return None, "Nessun media per questo tipo di riga."
+        try:
+            asset = MediaResolver(_NameSource(listing)).media(
+                row.day, row.kind, occ[row.index], media_name=row.media)
+        except MediaError:
+            return None, "Ci sono più file con lo stesso nome del giorno."
+        if asset is None:
+            return None, f"File mancante nella cartella {folder}."
+        file_id, _mime = listing[folder][asset.path]
+        return (folder, f"/p/{h(tag)}/file/{h(file_id)}"), None
+
+    def viewer_html(info, reason):
+        if info is None:
+            return f'<p class="mut">{h(reason)}</p>'
+        folder, url = info
+        if folder == "Images":
+            return f'<img src="{url}" alt="" style="max-width:100%;max-height:75vh">'
+        return f'<video src="{url}" controls preload="metadata" style="max-width:100%;max-height:75vh"></video>'
+
+    def roll_html():
+        """Colonna «Prossime uscite» a destra delle fasce, da pubblicazioni.json."""
+        data = uscite() if uscite else None
+        if not data:
+            return ""
+        hoy = datetime.now(tz).date()
+        items = []
+        for x in data.get("in_corso", []):
+            if not x.get("data"):
+                continue
+            try:
+                when = date.fromisoformat(x["data"])
+            except ValueError:
+                continue
+            if when >= hoy - timedelta(days=1):
+                items.append((when, x))
+        if not items:
+            return ""
+        items.sort(key=lambda item: item[0])
+        lis = "".join(
+            f'<li><span class="roll-date">{when.day} {MESI[when.month - 1]} {when.year}</span>'
+            f'<span class="roll-title">{h(x.get("titolo_esteso", ""))}</span></li>'
+            for when, x in items)
+        # Ogni metà del nastro ripete le uscite fino a coprire la colonna: lo scorrimento resta continuo.
+        block = lis
+        while block.count("<li>") < 20:
+            block += lis
+        seconds = max(20, block.count("<li>") * 3)
+        return (f'<aside class="roll" aria-label="Prossime uscite">'
+                f'<div class="roll-head">Prossime uscite</div>'
+                f'<div class="roll-viewport"><div class="roll-track" style="animation-duration:{seconds}s">'
+                f'<ul>{block}</ul><ul aria-hidden="true">{block}</ul>'
+                f'</div></div></aside>')
+
+    @app.get("/", response_class=HTMLResponse)
+    def home(_=Depends(require_auth)):
+        bands = "".join(
+            f'<section class="band">'
+            f'<a class="band-link" href="/p/{h(p["tag"])}">{h(p.get("nome", p["tag"]))}</a>'
+            + (f'<img class="band-img" src="{h(p["home_image"])}" alt="{h(p.get("nome", p["tag"]))}">'
+               if p.get("home_image") else '<div class="band-img band-empty"></div>')
+            + '</section>'
+            for p in pages)
+        logout = ('<form method="post" action="/logout"><button>Esci</button></form>')
+        return page_html("Pagine", f'<style>{HOME_CSS}</style><div class="home-row"><div class="bands">{bands}</div>{roll_html()}</div>{logout}')
+
+    @app.get("/calendario", response_class=HTMLResponse)
+    def calendar_view(tag: str = "", _=Depends(require_auth)):
+        page = page_or_404(tag) if tag else pages[0]
+        tag = page["tag"]
+        header, rows, _md5 = load_registry(page)
+        state, _sha = state_store.load(tag)
+        occ = occurrences(rows)
+        per_day = {}
+        for row in rows:
+            if not row.kind:
+                continue
+            try:
+                day = row.day
+            except ValueError:
+                continue
+            entry = state.get(f"{row.day}:{row.kind}:{occ[row.index]}", {})
+            status_value = entry.get("status") or row.status
+            per_day.setdefault(day, []).append((status_value, row.approved))
+        year = calendar_year
+        first = date(year, 1, 1)
+        days_in_year = (date(year + 1, 1, 1) - first).days
+        today_real = datetime.now(tz).date()
+        nav = " ".join(f'<a href="/calendario?tag={h(p["tag"])}">{h(p["tag"])}</a>' for p in pages)
+        legend = ('<p>verde = tutti pubblicati · rosso = almeno un fallito · '
+                  'giallo = approvato, in attesa · bianco = da approvare · contorno blu = oggi</p>')
+        body = [f'<p><a href="/">&#8962; Home</a> &middot; {nav}</p>', f'<h2>{h(tag)} · {year}</h2>', legend]
+        for month in range(1, 13):
+            body.append(f"<h3>{MESI[month - 1]} {year}</h3>")
+            body.append('<table class="cal"><tr><th>Sett.</th>' +
+                        "".join(f"<th>{g}</th>" for g in GIORNI) + "</tr><tr>")
+            month_first = date(year, month, 1)
+            first_monday = month_first - timedelta(days=month_first.weekday())
+            body.append(f'<th class="wk">{first_monday.isocalendar()[1]}</th>')
+            body.append("<td></td>" * month_first.weekday())
+            for offset in range(days_in_year):
+                real = first + timedelta(days=offset)
+                if real.month != month:
+                    continue
+                if real.weekday() == 0 and real.day != 1:
+                    body.append(f'</tr><tr><th class="wk">{real.isocalendar()[1]}</th>')
+                day = offset + 1
+                items = per_day.get(day, [])
+                cls = _calendar_class(items)
+                if real == today_real:
+                    cls += " today"
+                count = len(items) or ""
+                body.append(f'<td class="{cls}"><a href="/p/{h(tag)}?giorno={day}">'
+                            f'{real.day}<br><small>{count}</small></a></td>')
+            body.append("</tr></table>")
+        body.append("<script>document.addEventListener('DOMContentLoaded', function () {"
+                    "var t = document.querySelector('td.today');"
+                    "if (t) { t.scrollIntoView({block: 'center'}); }"
+                    "});</script>")
+        return page_html(f"Calendario {tag}", "".join(body), theme=tag)
+
+    @app.get("/p/{tag}/file/{file_id}")
+    def media_file(tag: str, file_id: str, _=Depends(require_auth)):
+        page = page_or_404(tag)
+        listing = media_listing(page)
+        allowed = {fid: mime for folder in listing.values() for fid, mime in folder.values()}
+        if file_id not in allowed:
+            raise HTTPException(status_code=404, detail="File non trovato")
+        return Response(content=media_for(page).download(file_id), media_type=allowed[file_id])
+
+    @app.get("/p/{tag}", response_class=HTMLResponse)
+    def day_view(tag: str, request: Request, giorno: int = 0, mostra: int = 0, settimana: int = 0,
+                 _=Depends(require_auth)):
+        page = page_or_404(tag)
+        if settimana and not giorno:
+            if not 1 <= settimana <= 53:
+                raise HTTPException(status_code=400, detail="Settimana deve essere tra 1 e 53")
+            try:
+                monday = date.fromisocalendar(calendar_year, settimana, 1)
+                giorno = monday.timetuple().tm_yday if monday.year == calendar_year else 1
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Settimana non valida per l'anno")
+        day = giorno or today()
+        can_write = getattr(request.state, "role", "admin") != "guest"
+        header, rows, sha_md5 = load_registry(page)
+        state, _sha = state_store.load(tag)
+        occ = occurrences(rows)
+        body = [f'<p><a href="/">&#8962; Home</a></p>',
+                f'<h1 style="display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;">{h(tag)} &middot; giorno {day} <a href="/calendario?tag={h(tag)}" style="font-size:14px;font-weight:400;letter-spacing:0;text-transform:none;white-space:nowrap;">calendario</a></h1>',
+                f'<p><a href="/p/{h(tag)}?giorno={day - 1}">&larr; giorno prec.</a> | '
+                f'<a href="/p/{h(tag)}?giorno={day + 1}">giorno succ. &rarr;</a></p>',
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:24px;">'
+                f'<form method="get" action="/p/{h(tag)}">'
+                f'<label>Vai al giorno (1-366) <input type="number" name="giorno" min="1" max="366" '
+                f'value="{day}" required></label> '
+                f'<button type="submit">Vai</button></form> '
+                f'<form method="get" action="/p/{h(tag)}">'
+                f'<label>Vai alla settimana (1-53) <input type="number" name="settimana" min="1" max="53" '
+                f'required></label> '
+                f'<button type="submit">Vai</button></form></div>',
+                TESTO_CSS_TAG + '<table><tr><th>Ora</th><th>Tipo</th><th>Argomento</th>'
+                '<th>Media</th><th>Approvato</th><th>Esito</th><th>Link post</th></tr>']
+        table_at = len(body) - 1
+        listing = media_listing(page)
+        day_rows = [r for r in rows if r.day == day and r.kind]
+        target = next((r for r in day_rows if r.index == mostra), None)
+        if target is None:
+            target = next((r for r in day_rows if media_info(tag, r, occ, listing)[0]), None)
+        if target is None and day_rows:
+            target = day_rows[0]
+        toolbar_html = ""
+        for row in rows:
+            if row.day != day or not row.kind:
+                continue
+            key = f"{row.day}:{row.kind}:{occ[row.index]}"
+            entry = state.get(key, {})
+            esito = entry.get("status") or row.status or "in attesa"
+            detail = entry.get("error") or ""
+            approved = row.approved
+            toggle = "no" if approved else APPROVED
+            label = "Revoca" if approved else "Approva"
+            cls_ap = "b-revoca" if approved else "b-ok"
+            anteprima = (f'<a class="b-info" href="/p/{h(tag)}?giorno={day}&mostra={row.index}#anteprima">'
+                         f'anteprima</a>')
+            if can_write:
+                azioni = (
+                    f'<form method="post" action="/p/{h(tag)}/approva">'
+                    f'<input type="hidden" name="index" value="{row.index}">'
+                    f'<input type="hidden" name="giorno" value="{day}">'
+                    f'<input type="hidden" name="valore" value="{toggle}">'
+                    f'<button class="{cls_ap}">{label}</button></form>'
+                    f'<a class="b-edit" href="/p/{h(tag)}/riga/{row.index}?giorno={day}">modifica</a> · '
+                    + anteprima +
+                    f'<form method="post" action="/p/{h(tag)}/stato">'
+                    f'<input type="hidden" name="key" value="{h(key)}">'
+                    f'<input type="hidden" name="giorno" value="{day}">'
+                    f'<button class="b-info" name="azione" value="riprova">riprova</button>'
+                    f'<button class="b-skip" name="azione" value="salta">salta</button>'
+                    f'<button class="b-pub" name="azione" value="pubblicato">segna pubblicato</button>'
+                    f'<input name="post_id" placeholder="post_id" size="12"></form>'
+                    f'<form method="post" action="/p/{h(tag)}/riga/{row.index}/elimina" '
+                    f'onsubmit="return confirm(\'Eliminare questa riga?\')">'
+                    f'<input type="hidden" name="giorno" value="{day}">'
+                    f'<button class="b-del">elimina</button></form>')
+            else:
+                azioni = anteprima
+            if target is not None and row.index == target.index:
+                toolbar_html = azioni
+            selected = " class=\"sel\"" if target is not None and row.index == target.index else ""
+            body.append(
+                f"<tr{selected}><td><a href=\"/p/{h(tag)}?giorno={day}&mostra={row.index}#anteprima\">"
+                f"{h(row.get('ORA'))}</a></td><td>{h(row.kind)}</td>"
+                f"<td>{h(row.get('ARGOMENTO'))}</td>"
+                f"<td>{h(row.media or '(auto)')}</td>"
+                f"<td>{'sì' if approved else 'no'}</td>"
+                f"<td>{h(esito)}<br><small>{h(detail)}</small></td>"
+                f"<td>{post_link(entry)}</td></tr>"
+                f'<tr class="testo-row"><td colspan="7"><div class="testo-box">'
+                f'<span class="lbl">Testo</span>{h(row.text)}</div></td></tr>')
+        body.append("</table>")
+        if toolbar_html:
+            body.insert(table_at, f'<div class="toolbar">{toolbar_html}</div>')
+        if target is None:
+            viewer = '<p class="mut">Nessuna riga per questo giorno.</p>'
+        else:
+            info, reason = media_info(tag, target, occ, listing)
+            viewer = (f'<h3>Riga {target.index} · {h(target.kind)} · {h(target.media or "(auto)")}</h3>'
+                      + viewer_html(info, reason))
+            if can_write and target.kind in UPLOAD_FOLDERS:
+                accept = ",".join(UPLOAD_FOLDERS[target.kind][1])
+                viewer += (f'<form method="post" action="/p/{h(tag)}/riga/{target.index}/media" '
+                           f'enctype="multipart/form-data" style="margin-top:16px">'
+                           f'<input type="hidden" name="giorno" value="{day}">'
+                           f'<input type="file" name="file" accept="{accept}" required> '
+                           f'<button>Carica e collega</button><br><small class="mut">'
+                           f'max 15 MB · il nome del file viene scelto dal sistema</small></form>')
+        add_form = new_row_form(tag, day) if can_write else ""
+        body.append('<div class="split"><div>' + add_form + '</div>'
+                    f'<div class="viewer" id="anteprima">{viewer}</div></div>')
+        return page_html(tag, "".join(body), theme=tag)
+
+    @app.post("/p/{tag}/approva")
+    def approve(tag: str, index: int = Form(...), valore: str = Form(...),
+                giorno: int = Form(...), _=Depends(require_write)):
+        page = page_or_404(tag)
+        try:
+            header, rows, md5 = load_registry(page)
+            row = find_row(rows, index)
+            row.data["APPROVATO"] = valore
+            registry_for(page).save(write_csv(header, rows), md5)
+        except ConflictError as exc:
+            return error_page(str(exc), tag, giorno)
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}", status_code=303)
+
+    @app.get("/p/{tag}/riga/{index}", response_class=HTMLResponse)
+    def edit_form(tag: str, index: int, request: Request, giorno: int = 0, _=Depends(require_auth)):
+        page = page_or_404(tag)
+        header, rows, _md5 = load_registry(page)
+        row = find_row(rows, index)
+        day = giorno or row.day
+        can_write = getattr(request.state, "role", "admin") != "guest"
+        current_tipo = row.get("TIPO")
+        tipo_options = "".join(
+            f'<option value="{t}"{" selected" if t == current_tipo else ""}>{t}</option>' for t in TIPI)
+        inputs = [f'<p><label>TIPO<br><select name="TIPO">{tipo_options}</select></label></p>']
+        fields = [("ORA", "Ora (HH:MM)"), ("TESTO", "Testo"), ("HASHTAGS", "Hashtag"),
+                  ("LINK NEL PRIMO COMMENTO", "Link nel primo commento")]
+        for name, label in fields:
+            value = row.get(name)
+            if name == "TESTO":
+                control = f'<textarea name="{name}" rows="8" cols="70">{h(value)}</textarea>'
+            else:
+                control = f'<input name="{name}" value="{h(value)}" size="70">'
+            inputs.append(f"<p><label>{label}<br>{control}</label></p>")
+        form = (f'<h1>{h(tag)} · riga {index}</h1>'
+                f'<form method="post" action="/p/{h(tag)}/riga/{index}">'
+                f'<input type="hidden" name="giorno" value="{day}">'
+                + "".join(inputs) + '<button>Salva</button></form>')
+        if can_write and row.kind in UPLOAD_FOLDERS:
+            accept = ",".join(UPLOAD_FOLDERS[row.kind][1])
+            form += (f'<h2>Media</h2>'
+                     f'<form method="post" action="/p/{h(tag)}/riga/{index}/media" '
+                     f'enctype="multipart/form-data">'
+                     f'<input type="hidden" name="giorno" value="{day}">'
+                     f'<input type="file" name="file" accept="{accept}" required> '
+                     f'<button>Carica e collega</button><br><small class="mut">'
+                     f'max 15 MB · il nome del file viene scelto dal sistema · '
+                     f'salva prima il TIPO se lo cambi</small></form>')
+        return page_html(f"{tag} riga {index}", form, theme=tag)
+
+    @app.post("/p/{tag}/riga/{index}")
+    def edit_save(tag: str, index: int, giorno: int = Form(...),
+                  TIPO: str = Form(""), ORA: str = Form(""), TESTO: str = Form(""),
+                  HASHTAGS: str = Form(""), LINK: str = Form("", alias="LINK NEL PRIMO COMMENTO"),
+                  _=Depends(require_write)):
+        page = page_or_404(tag)
+        if TIPO and TIPO not in TIPI:
+            raise HTTPException(status_code=400, detail="TIPO deve essere Post, Video o Testo")
+        if ORA:
+            try:
+                datetime.strptime(ORA, "%H:%M")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="ORA deve essere HH:MM")
+        try:
+            header, rows, md5 = load_registry(page)
+            row = find_row(rows, index)
+            if TIPO:
+                row.data["TIPO"] = TIPO
+            if ORA:
+                row.data["ORA"] = ORA
+            row.data["TESTO"] = TESTO
+            row.data["HASHTAGS"] = HASHTAGS
+            row.data["LINK NEL PRIMO COMMENTO"] = LINK
+            registry_for(page).save(write_csv(header, rows), md5)
+        except ConflictError as exc:
+            return error_page(str(exc), tag, giorno)
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}", status_code=303)
+
+    @app.post("/p/{tag}/aggiungi")
+    def add_row(tag: str, giorno: int = Form(...), TIPO: str = Form(...), ORA: str = Form(...),
+                ARGOMENTO: str = Form(""), TESTO: str = Form(""), HASHTAGS: str = Form(""),
+                LINK: str = Form("", alias="LINK NEL PRIMO COMMENTO"), _=Depends(require_write)):
+        page = page_or_404(tag)
+        if TIPO not in TIPI:
+            raise HTTPException(status_code=400, detail="TIPO deve essere Post, Video o Testo")
+        try:
+            datetime.strptime(ORA, "%H:%M")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="ORA deve essere HH:MM")
+        try:
+            header, rows, md5 = load_registry(page)
+            data = {name: "" for name in header}
+            data.update({"GIORNO": str(giorno), "TIPO": TIPO, "ORA": ORA, "ARGOMENTO": ARGOMENTO,
+                         "TESTO": TESTO, "HASHTAGS": HASHTAGS, "LINK NEL PRIMO COMMENTO": LINK,
+                         "PIATTAFORME": "facebook"})
+            # in coda: le occorrenze delle righe esistenti non cambiano
+            rows.append(Row(index=len(rows) + 1, data=data))
+            registry_for(page).save(write_csv(header, rows), md5)
+        except ConflictError as exc:
+            return error_page(str(exc), tag, giorno)
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}", status_code=303)
+
+    @app.post("/p/{tag}/riga/{index}/elimina")
+    def delete_row(tag: str, index: int, giorno: int = Form(...), _=Depends(require_write)):
+        page = page_or_404(tag)
+        try:
+            header, rows, md5 = load_registry(page)
+            row = find_row(rows, index)
+            # le chiavi di stato usano l'occorrenza: non si elimina se la riga o una successiva
+            # dello stesso giorno e tipo ha già uno stato, altrimenti lo stato scivola su un'altra riga
+            mine = occurrences(rows)[row.index]
+            prefix = f"{row.day}:{row.kind}:"
+            state, _sha = state_store.load(tag)
+            for key in state:
+                suffix = key[len(prefix):] if key.startswith(prefix) else ""
+                if suffix.isdigit() and int(suffix) >= mine:
+                    return error_page("Riga non eliminabile: ha già uno stato di pubblicazione "
+                                      "(o una riga successiva dello stesso giorno e tipo ce l'ha). "
+                                      "Usa 'salta' o modifica il testo.", tag, giorno)
+            rows = [r for r in rows if r.index != index]
+            registry_for(page).save(write_csv(header, rows), md5)
+        except ConflictError as exc:
+            return error_page(str(exc), tag, giorno)
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}", status_code=303)
+
+    @app.post("/p/{tag}/riga/{index}/media")
+    def upload_media(tag: str, index: int, giorno: int = Form(...),
+                     file: UploadFile = File(...), _=Depends(require_write)):
+        page = page_or_404(tag)
+        if media_for is None:
+            raise HTTPException(status_code=503, detail="Cartelle media non configurate")
+        header, rows, _md5 = load_registry(page)
+        row = find_row(rows, index)
+        if row.kind not in UPLOAD_FOLDERS:
+            return error_page("Per i video carica il file direttamente su Drive, nella cartella Video.",
+                              tag, giorno, status_code=400)
+        folder, allowed = UPLOAD_FOLDERS[row.kind]
+        ext = os.path.splitext(file.filename or "")[1].lower()
+        if ext not in allowed:
+            return error_page(f"Formato non valido. Per questa riga: {', '.join(allowed)}.",
+                              tag, giorno, status_code=400)
+        data = file.file.read(MAX_UPLOAD + 1)
+        if len(data) > MAX_UPLOAD:
+            return error_page("File troppo grande (massimo 15 MB).", tag, giorno, status_code=413)
+        stem = f"{row.day:03d}{stem_suffix(occurrences(rows)[row.index])}"
+        media = media_for(page)
+        for name in media.list(folder):
+            base = os.path.splitext(name)[0]
+            if base == stem or base.endswith("_" + stem):
+                return error_page(f"Esiste già «{name}» in {folder}: non sovrascrivo. "
+                                  "Eliminalo su Drive se vuoi sostituirlo.", tag, giorno)
+        media.upload(folder, f"{stem}{ext}", data, allowed[ext])
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}&mostra={index}#anteprima", status_code=303)
+
+    @app.post("/p/{tag}/stato")
+    def change_state(tag: str, key: str = Form(...), azione: str = Form(...),
+                     giorno: int = Form(...), post_id: str = Form(""), _=Depends(require_write)):
+        page_or_404(tag)
+        if azione not in STATE_ACTIONS:
+            raise HTTPException(status_code=400, detail="Azione sconosciuta")
+        now = datetime.now(tz).isoformat(timespec="seconds")
+        try:
+            state, sha = state_store.load(tag)
+            if azione == "riprova":
+                state.pop(key, None)
+            elif azione == "salta":
+                state[key] = {"status": "skipped", "error": "Saltato dalla web app", "last_attempt": now}
+            else:
+                state[key] = {"status": "published", "post_id": post_id.strip(), "error": "",
+                              "last_attempt": now}
+            state_store.save(tag, state, sha, f"web: {azione} {key}")
+        except ConflictError as exc:
+            return error_page(str(exc), tag, giorno)
+        return RedirectResponse(f"/p/{tag}?giorno={giorno}", status_code=303)
+
+    def load_registry(page):
+        text, md5 = registry_for(page).load()
+        header, rows = read_csv(text)
+        return header, rows, md5
+
+    def find_row(rows, index):
+        for row in rows:
+            if row.index == index:
+                return row
+        raise HTTPException(status_code=404, detail="Riga non trovata")
+
+    return app
+
+
+def h(value):
+    return html.escape(str(value), quote=True)
+
+
+LANDWAR_CSS = '''
+:root{--bg:#16120d;--panel:#211a12;--ink:#e6d8b8;--muted:#9c8d6c;--line:#4a3b26;--gold:#c9a24a;--crimson:#9b2335;--green:#3c6e47;--mist:#2a2a2e;}
+body{font-family:Georgia,"Times New Roman",serif;margin:0;padding:1.2rem;background:radial-gradient(ellipse at top,#241c13 0%,var(--bg) 70%);color:var(--ink);min-height:100vh;}
+h1,h2,h3{font-weight:normal;letter-spacing:.04em;color:var(--gold);}
+h1{border-bottom:1px solid var(--line);padding-bottom:.3rem;}
+a{color:var(--gold);} a:hover{color:#e7c673;}
+table{border-collapse:collapse;width:100%;font-size:14px;background:var(--panel);}
+td,th{border:1px solid var(--line);padding:4px;vertical-align:top;color:var(--ink);}
+th{color:var(--gold);background:#2b2216;}
+button,input,select,textarea{font-family:inherit;background:#2b2216;color:var(--ink);border:1px solid var(--line);border-radius:2px;}
+button{cursor:pointer;padding:3px 8px;} button:hover{border-color:var(--gold);color:var(--gold);}
+table.cal{table-layout:fixed;}
+table.cal td{height:60px;text-align:center;border:1px solid var(--line);}
+table.cal td a{display:block;color:inherit;text-decoration:none;height:100%;}
+.cal-ok{background:#1f3324;} .cal-fail{background:#3a1820;}
+.cal-appr{background:#3b2f14;} .cal-plan,.cal-empty{background:var(--panel);}
+.today{outline:2px solid var(--gold);}
+.split{display:flex;gap:48px;align-items:flex-start;margin-top:20px;}
+td.azioni{min-width:190px;}
+td.azioni form{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:0 0 8px;}
+td.azioni button{text-align:left;width:100%;}
+td.azioni input[type=text],td.azioni input:not([type]){width:100%;box-sizing:border-box;}
+.split>div{flex:1;min-width:0;}
+@media (max-width:700px){.split{flex-direction:column;gap:16px;}td.azioni{min-width:0;}table{font-size:13px;}td{word-break:break-word;}.viewer{min-height:0;order:-1;}}
+.viewer{padding:12px;border:1px solid var(--line);min-height:360px;background:var(--mist);text-align:center;}
+.mut{color:var(--muted);font-style:italic;}
+'''
+
+HOME_CSS = '''body{background:#efe3c6;}
+.bands{display:flex;flex-direction:column;gap:18px;max-width:900px;margin:0 auto;}
+.band{display:flex;flex-direction:column;}
+.band-link{display:flex;align-items:center;justify-content:center;height:110px;background:#e9d7aa;color:#2a2318;text-decoration:none;font-size:22px;letter-spacing:.08em;text-transform:uppercase;border-top:1px solid #8a6d1e;border-bottom:1px solid #8a6d1e;}
+.band-link:hover{background:#dfc896;}
+.band-img{display:block;width:100%;height:220px;object-fit:cover;background:#ddd;}
+.band-empty{background:linear-gradient(135deg,#c9c0ab,#8a8170);}
+@media (max-width:700px){.band-link{height:80px;font-size:17px;}.band-img{height:150px;}}
+.home-row{display:flex;gap:16px;align-items:stretch;max-width:1140px;margin:0 auto;}
+.home-row .bands{flex:1;min-width:0;margin:0;max-width:900px;}
+.roll{width:240px;flex:none;background:#2a2318;color:#e9d7aa;border-top:1px solid #8a6d1e;border-bottom:1px solid #8a6d1e;display:flex;flex-direction:column;overflow:hidden;}
+.roll-head{padding:10px 12px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;border-bottom:1px solid #8a6d1e;}
+.roll-viewport{position:relative;flex:1;overflow:hidden;min-height:200px;}
+.roll-track{animation:roll-up linear infinite;}
+.roll-track:hover{animation-play-state:paused;}
+.roll-track ul{margin:0;padding:0;list-style:none;}
+.roll li{padding:10px 12px;border-bottom:1px solid #4a3d24;}
+.roll-date{display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.85;}
+.roll-title{display:block;font-size:14px;line-height:1.35;}
+@keyframes roll-up{from{transform:translateY(0);}to{transform:translateY(-50%);}}
+@media (max-width:700px){.roll{display:none;}.home-row{display:block;}}
+@media (prefers-reduced-motion:reduce){.roll-track{animation:none;}}
+'''
+
+TESTO_CSS_TAG = ('<style>.testo-row td{border:none;padding:0 4px 14px;}'
+                 '.testo-box{background:var(--panel,#f7f5ef);color:var(--ink,#222);border:1px solid var(--line,#ddd);border-radius:8px;'
+                 'padding:10px 12px;font-size:15px;line-height:1.6;max-width:68ch;white-space:normal;}'
+                 '.testo-box .lbl{display:block;font-size:12px;color:var(--muted,#666);margin-bottom:4px;}'
+                 '.toolbar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:10px 0;'
+                 'padding:8px 10px;border:1px solid var(--line,#ddd);border-radius:8px;}'
+                 '.toolbar form{display:inline-flex;gap:4px;align-items:center;margin:0;}'
+                 '.toolbar input{width:130px;font-size:15px;padding:6px;}'
+                 '.toolbar button,.toolbar a{font-size:15px;font-weight:700;text-transform:uppercase;'
+                 'letter-spacing:.04em;color:#fff;border:none;border-radius:6px;padding:9px 14px;'
+                 'text-decoration:none;display:inline-block;cursor:pointer;font-family:system-ui,sans-serif;}'
+                 '.toolbar a{text-decoration:none;}'
+                 '.b-ok{background:#1f8a4c;}.b-revoca{background:#5b5b66;}.b-edit{background:#e07b1f;}'
+                 '.b-info{background:#2f6fd6;}.b-skip{background:#b8860b;}.b-pub{background:#117a72;}'
+                 '.b-del{background:#c62828;}'
+                 'tr.sel td{background:var(--line,#eee);}'
+                 '@media (max-width:700px){.testo-box{max-width:none;}}</style>')
+
+BASE_CSS = '''body{font-family:system-ui,sans-serif;margin:1rem;}
+table{border-collapse:collapse;width:100%;font-size:14px;}
+td,th{border:1px solid #ccc;padding:4px;vertical-align:top;}
+button{margin:2px;}
+table.cal{table-layout:fixed;}
+table.cal td{height:60px;text-align:center;border:1px solid #ccc;}
+table.cal td a{display:block;color:inherit;text-decoration:none;height:100%;}
+.cal-ok{background:#c8e6c9;} .cal-fail{background:#ffcdd2;}
+.cal-appr{background:#fff9c4;} .cal-plan,.cal-empty{background:#fff;}
+.today{outline:2px solid #1565c0;}
+.split{display:flex;gap:48px;align-items:flex-start;margin-top:20px;}
+td.azioni{min-width:190px;}
+td.azioni form{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:0 0 8px;}
+td.azioni button{text-align:left;width:100%;}
+td.azioni input[type=text],td.azioni input:not([type]){width:100%;box-sizing:border-box;}
+.split>div{flex:1;min-width:0;}
+@media (max-width:700px){.split{flex-direction:column;gap:16px;}td.azioni{min-width:0;}table{font-size:13px;}td{word-break:break-word;}.viewer{min-height:0;order:-1;}}
+.viewer{padding:12px;border:1px solid #ccc;min-height:360px;background:#fafafa;text-align:center;}'''
+
+
+SCIFI_PALETTE = dict(
+    bg="#0a0d12", bg_grad="radial-gradient(ellipse at top,#111a24 0%,#0a0d12 70%)",
+    panel="#121922", ink="#c4ced9", muted="#6b7b8c", line="#24313f", accent="#9fb4c7",
+    hover="#ffffff", ok="#173a31", fail="#4a1620", appr="#1d2a3d", field="#17212c",
+    th="#17212c", viewer="#0f151c", h1line="#c8283c", orn="",
+    font="Consolas,'Courier New',monospace", ls=".08em")
+
+HORROR_PALETTE = dict(
+    bg="#07060d", bg_grad="radial-gradient(ellipse at 50% 0%,#1a1430 0%,#07060d 70%)",
+    panel="#0e0c1a", ink="#cfc6e6", muted="#7a6f9c", line="#2d2650", accent="#9d86d6",
+    hover="#e0d4ff", ok="#1c3a33", fail="#3b1024", appr="#2a2150", field="#17142a",
+    th="#15122a", viewer="#0b0917", h1line="#2d2650", orn="\\25C6  ",
+    font="'Palatino Linotype',Palatino,'Book Antiqua',serif", ls=".2em")
+
+THEME_TEMPLATE = """
+:root{--bg:@bg@;--panel:@panel@;--ink:@ink@;--muted:@muted@;--line:@line@;--accent:@accent@;--hover:@hover@;}
+body{font-family:@font@;margin:0;padding:1.2rem;background:@bg_grad@;color:var(--ink);min-height:100vh;}
+h1,h2,h3{font-weight:normal;letter-spacing:@ls@;color:var(--accent);text-transform:uppercase;}
+h1{border-bottom:1px solid @h1line@;padding-bottom:.3rem;}
+h1::before{content:"@orn@";color:var(--accent);}
+a{color:var(--accent);} a:hover{color:var(--hover);}
+table{border-collapse:collapse;width:100%;font-size:14px;background:var(--panel);}
+td,th{border:1px solid var(--line);padding:4px;vertical-align:top;color:var(--ink);}
+th{color:var(--accent);background:@th@;}
+button,input,select,textarea{font-family:inherit;background:@field@;color:var(--ink);border:1px solid var(--line);border-radius:2px;}
+button{cursor:pointer;padding:3px 8px;} button:hover{border-color:var(--accent);color:var(--accent);}
+table.cal{table-layout:fixed;}
+table.cal td{height:60px;text-align:center;border:1px solid var(--line);}
+table.cal td a{display:block;color:inherit;text-decoration:none;height:100%;}
+.cal-ok{background:@ok@;} .cal-fail{background:@fail@;}
+.cal-appr{background:@appr@;} .cal-plan,.cal-empty{background:var(--panel);}
+.today{outline:2px solid var(--accent);}
+.split{display:flex;gap:48px;align-items:flex-start;margin-top:20px;}
+td.azioni{min-width:190px;}
+td.azioni form{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:0 0 8px;}
+td.azioni button{text-align:left;width:100%;}
+td.azioni input[type=text],td.azioni input:not([type]){width:100%;box-sizing:border-box;}
+.split>div{flex:1;min-width:0;}
+.viewer{padding:12px;border:1px solid var(--line);min-height:360px;background:@viewer@;text-align:center;}
+.mut{color:var(--muted);font-style:italic;}
+@media (max-width:700px){.split{flex-direction:column;gap:16px;}td.azioni{min-width:0;}table{font-size:13px;}td{word-break:break-word;}.viewer{min-height:0;order:-1;}}
+"""
+
+
+def theme_css(palette):
+    css = THEME_TEMPLATE
+    for key, value in palette.items():
+        css = css.replace("@" + key + "@", value)
+    return css
+
+
+THEME_CSS = {}
+THEME_SUFFIX = {}
+
+
+
+
+def music_bar(theme):
+    return ""
+
+
+MUSIC_BAR_TEMPLATE = """<div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:8px 12px;font-size:13px">
+<audio id="bgm" src="__SRC__" loop preload="none"></audio>
+<button id="bgm-play" type="button" aria-label="Riproduci musica" style="width:34px;height:34px;border-radius:50%;cursor:pointer">&#9654;</button>
+<input id="bgm-vol" type="range" min="0" max="100" value="60" aria-label="Volume musica" style="width:90px">
+</div>
+<script>
+(function(){
+  var a=document.getElementById('bgm'), b=document.getElementById('bgm-play'), v=document.getElementById('bgm-vol');
+  var saved=null; try{ saved=localStorage.getItem('bgm-volume'); }catch(e){}
+  if(saved!==null){ v.value=saved; }
+  a.volume=v.value/100;
+  v.addEventListener('input',function(){ a.volume=v.value/100; try{ localStorage.setItem('bgm-volume',v.value); }catch(e){} });
+  b.addEventListener('click',function(){
+    if(a.paused){ a.play(); } else { a.pause(); }
+  });
+  a.addEventListener('play',function(){ b.innerHTML='&#10074;&#10074;'; b.setAttribute('aria-label','Pausa musica'); });
+  a.addEventListener('pause',function(){ b.innerHTML='&#9654;'; b.setAttribute('aria-label','Riproduci musica'); });
+})();
+</script>"""
+
+
+def page_markup(title, body, theme=None, music=True):
+    """Ogni opera ha il suo tema; home e pagine senza tema usano lo stile base."""
+    css = THEME_CSS.get(theme, BASE_CSS)
+    suffix = THEME_SUFFIX.get(theme, " · pagine-agent")
+    return f"""<!doctype html><html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{h(title)}{suffix}</title>
+<style>{css}</style></head><body>{music_bar(theme) if music else ""}{body}</body></html>"""
+
+
+def post_link(entry):
+    """Link al post pubblicato su Facebook, dall'ID salvato nello stato."""
+    post_id = (entry.get("post_id") or "").strip()
+    if not post_id:
+        return "—"
+    return (f'<a href="https://www.facebook.com/{quote(post_id)}" target="_blank" '
+            f'rel="noopener">apri post</a>')
+
+
+class _NameSource:
+    """Adattatore: il resolver lavora su nomi di file, qui gli elenchi vengono da Drive."""
+
+    def __init__(self, listing):
+        self.listing = listing
+
+    def list(self, folder):
+        return {name: name for name in self.listing.get(folder, {})}
+
+    def local_path(self, folder, name):
+        return name
+
+
+def session_signature(password, expires, role="admin"):
+    key = hashlib.sha256(("pagine-agent-session:" + password).encode()).digest()
+    message = expires if role == "admin" else f"{role}:{expires}"
+    return hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+
+
+def safe_next(target):
+    """Accetta solo percorsi interni, per evitare redirect verso altri siti."""
+    if not target.startswith("/") or target.startswith("//"):
+        return "/"
+    return target
+
+
+def login_markup(next_url, error=""):
+    msg = f'<p style="color:#b00020">{h(error)}</p>' if error else ""
+    return (f'<h1>Accesso</h1>{msg}'
+            f'<form method="post" action="/login">'
+            f'<input type="hidden" name="next" value="{h(next_url)}">'
+            f'<p><label>Utente<br><input name="username" autocomplete="username" required></label></p>'
+            f'<p><label>Password<br><input name="password" type="password" '
+            f'autocomplete="current-password" required></label></p>'
+            f'<p><label><input type="checkbox" name="remember" value="1" checked> '
+            f'Ricordami su questo dispositivo (30 giorni)</label></p>'
+            f'<button>Entra</button></form>')
+
+
+def page_html(title, body, theme=None, music=True):
+    return HTMLResponse(page_markup(title, body, theme=theme, music=music))
+
+
+MESI = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio",
+        "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+GIORNI = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+
+
+def _calendar_class(items):
+    """items: [(stato, approvato)] dei post del giorno."""
+    if not items:
+        return "cal-empty"
+    statuses = [s for s, _ in items]
+    if "failed" in statuses:
+        return "cal-fail"
+    if all(s == "published" for s in statuses):
+        return "cal-ok"
+    if any(approved for _, approved in items):
+        return "cal-appr"
+    return "cal-plan"
+
+
+def new_row_form(tag, day):
+    options = "".join(f'<option value="{t}">{t}</option>' for t in TIPI)
+    return (f'<h2>Aggiungi riga</h2><form method="post" action="/p/{h(tag)}/aggiungi">'
+            f'<input type="hidden" name="giorno" value="{day}">'
+            f'<p><label>TIPO <select name="TIPO">{options}</select></label> '
+            f'<label>ORA <input name="ORA" value="10:00" size="6"></label></p>'
+            f'<p><label>Argomento<br><input name="ARGOMENTO" size="70"></label></p>'
+            f'<p><label>Testo<br><textarea name="TESTO" rows="6" cols="70"></textarea></label></p>'
+            f'<p><label>Hashtag<br><input name="HASHTAGS" size="70"></label></p>'
+            f'<p><label>Link nel primo commento<br><input name="LINK NEL PRIMO COMMENTO" size="70">'
+            f'</label></p><button>Aggiungi</button></form>')
+
+
+def error_page(message, tag, giorno, status_code=409):
+    body = (f"<h1>Errore</h1><p>{h(message)}</p>"
+            f'<p><a href="/p/{h(tag)}?giorno={giorno}">Torna alla pagina</a></p>')
+    return HTMLResponse(page_markup("Errore", body), status_code=status_code)
+
+
+def from_environment():
+    """Costruisce l'app leggendo config/pages.json e le variabili d'ambiente."""
+    import json
+    from webapp.stores import DriveMedia, DriveRegistry, GitHubState, drive_service
+
+    with open("config/pages.json", encoding="utf-8") as handle:
+        config = json.load(handle)
+    service = drive_service(os.environ["GDRIVE_SA_JSON"])
+    state = GitHubState(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPO"])
+    from webapp.pubblicazioni import PubblicazioniSource
+    uscite = (PubblicazioniSource(service, config["pubblicazioni_file_id"]).get
+              if config.get("pubblicazioni_file_id") else None)
+
+    def registry_for(page):
+        return DriveRegistry(service, page["drive_folder_id"], page["registry_file"])
+
+    def media_for(page):
+        return DriveMedia(service, page["drive_folder_id"])
+
+    return create_app(config["pages"], registry_for, state, timezone=config["timezone"],
+                      auth_user=os.environ.get("APP_USER"), auth_password=os.environ.get("APP_PASSWORD"),
+                      guest_user=os.environ.get("GUEST_USER"), guest_password=os.environ.get("GUEST_PASSWORD"),
+                      media_for=media_for, uscite=uscite)
+
+
+app = None
+if os.environ.get("GDRIVE_SA_JSON"):  # in produzione (es. uvicorn webapp.app:app)
+    app = from_environment()

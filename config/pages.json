@@ -1,0 +1,18 @@
+{
+  "timezone": "Europe/Rome",
+  "state_dir": "state",
+  "grace_minutes": 30,
+  "retry_minutes": 30,
+  "pages": [
+    {
+      "tag": "SdV",
+      "page_id": "DA_IMPOSTARE",
+      "registry_file": "reg2026.csv",
+      "drive_folder_id": "DA_IMPOSTARE",
+      "token_env": "FB_TOKEN_SDV",
+      "threads_token_env": "THREADS_TOKEN_SDV",
+      "ai_label": false,
+      "nome": "Roberta Pazzagli"
+    }
+  ]
+}
