@@ -497,3 +497,10 @@ def test_calendar_shows_iso_week_number_on_each_row(client):
     assert response.status_code == 200
     assert '<th class="wk">1</th>' in response.text
     assert '<th class="wk">49</th>' in response.text
+
+
+def test_registry_year_dal_nome_del_registro():
+    from webapp.app import registry_year
+    assert registry_year("reg2027.csv") == 2027
+    assert registry_year("reg2026.csv") == 2026
+    assert registry_year("registro.csv", default=2030) == 2030

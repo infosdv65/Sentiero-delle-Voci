@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import html
 import os
+import re
 import secrets
 import time
 from datetime import date, datetime, timedelta
@@ -853,6 +854,12 @@ def error_page(message, tag, giorno, status_code=409):
     return HTMLResponse(page_markup("Errore", body), status_code=status_code)
 
 
+def registry_year(registry_file, default=None):
+    """Anno dal nome del registro (reg2027.csv -> 2027); default se il nome non contiene un anno."""
+    match = re.search(r"(\d{4})", registry_file or "")
+    return int(match.group(1)) if match else (default or date.today().year)
+
+
 def from_environment():
     """Costruisce l'app leggendo config/pages.json e le variabili d'ambiente."""
     import json
@@ -873,6 +880,7 @@ def from_environment():
         return DriveMedia(service, page["drive_folder_id"])
 
     return create_app(config["pages"], registry_for, state, timezone=config["timezone"],
+                      calendar_year=registry_year(config["pages"][0].get("registry_file")),
                       auth_user=os.environ.get("APP_USER"), auth_password=os.environ.get("APP_PASSWORD"),
                       guest_user=os.environ.get("GUEST_USER"), guest_password=os.environ.get("GUEST_PASSWORD"),
                       media_for=media_for, uscite=uscite)
