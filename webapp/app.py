@@ -46,6 +46,14 @@ def create_app(pages, registry_for, state_store, timezone="Europe/Rome",
     state_store: oggetto con load(tag) e save(tag, state, sha, message)."""
     app = FastAPI(title="pagine-agent")
     app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
+
+    @app.exception_handler(Exception)
+    async def readable_error(request: Request, exc: Exception):
+        # invece di «Internal Server Error» mostra il motivo (resta anche nel log di Render)
+        logging.getLogger("pagine-agent").exception("errore su %s", request.url.path)
+        return HTMLResponse(page_markup("Errore", f"<h1>Errore</h1><p>{h(type(exc).__name__)}: {h(str(exc))}</p>"
+                                        '<p><a href="javascript:history.back()">Torna indietro</a></p>'),
+                            status_code=500)
     security = HTTPBasic(auto_error=False)
     tz = ZoneInfo(timezone)
     by_tag = {p["tag"]: p for p in pages}
