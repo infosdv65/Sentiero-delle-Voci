@@ -15,9 +15,8 @@
     "status": "skipped"
   },
   "350:Post:0": {
-    "error": "",
-    "last_attempt": "2026-12-16T14:39:35+01:00",
-    "post_id": "",
-    "status": "published"
+    "error": "Saltato dalla web app",
+    "last_attempt": "2026-12-16T14:41:03+01:00",
+    "status": "skipped"
   }
 }
