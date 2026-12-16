@@ -13,5 +13,9 @@
   "349:Video:0": {
     "error": "Orario superato di 47 min: saltato",
     "status": "skipped"
+  },
+  "350:Post:0": {
+    "error": "Media mancante per Post giorno 350",
+    "status": "skipped"
   }
 }
