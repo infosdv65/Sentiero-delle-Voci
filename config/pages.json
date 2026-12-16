@@ -1,7 +1,7 @@
 {
   "timezone": "Europe/Rome",
   "state_dir": "state",
-  "grace_minutes": 30,
+  "grace_minutes": 90,
   "retry_minutes": 30,
   "pages": [
     {
