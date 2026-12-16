@@ -15,7 +15,8 @@
     "status": "skipped"
   },
   "350:Post:0": {
-    "error": "Media mancante per Post giorno 350",
+    "error": "Saltato dalla web app",
+    "last_attempt": "2026-12-16T14:33:57+01:00",
     "status": "skipped"
   }
 }
