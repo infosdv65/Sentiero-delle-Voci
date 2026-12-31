@@ -108,5 +108,9 @@
     "last_attempt": "2026-12-30T19:05:06+00:00",
     "post_id": "1370530806134845_122138491719496947",
     "status": "published"
+  },
+  "365:Video:0": {
+    "error": "Orario superato di 300 min: saltato",
+    "status": "skipped"
   }
 }
